@@ -1,0 +1,67 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+
+    function hasRole(roles) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/profiles/$(request.auth.uid))
+        && get(/databases/$(database)/documents/profiles/$(request.auth.uid)).data.role in roles;
+    }
+
+    // ผู้ใช้อ่านโปรไฟล์ของตัวเองได้เท่านั้น ห้ามเขียนจากฝั่งเว็บ (กำหนดสิทธิ์ใน Firebase Console)
+    match /profiles/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    match /repair_requests/{id} {
+      allow read: if hasRole(['technician', 'approver', 'admin'])
+                  || (signedIn() && resource.data.reporter_user_id == request.auth.uid);
+
+      // ผู้แจ้งสร้างได้เฉพาะสถานะ submitted และเป็นเจ้าของเอง
+      allow create: if signedIn()
+        && request.resource.data.reporter_user_id == request.auth.uid
+        && request.resource.data.status == 'submitted'
+        && request.resource.data.keys().hasOnly([
+             'reporter_user_id','reporter_name','department','contact','item_type',
+             'location','detail','photo_path','photo_url','status','ticket_no',
+             'created_at','updated_at'])
+        && request.resource.data.detail.size() <= 5300
+        && (request.resource.data.photo_url == null
+            || (request.resource.data.photo_url is string
+                && request.resource.data.photo_url.matches('^data:image/(jpeg|png|webp);base64,.*')
+                && request.resource.data.photo_url.size() <= 900000));
+
+      allow update: if
+        // 1) ช่างซ่อม / แอดมิน: ประเมินราคา (submitted -> pending_approval)
+        (hasRole(['technician', 'admin'])
+          && resource.data.status == 'submitted'
+          && request.resource.data.status == 'pending_approval'
+          && request.resource.data.estimated_cost is number
+          && request.resource.data.estimated_cost >= 0
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+               ['status','updated_at','estimated_cost','estimate_note',
+                'estimated_by','estimated_by_name','estimated_at']))
+        ||
+        // 2) ผู้อำนวยการ / แอดมิน: อนุมัติหรือไม่อนุมัติ (pending_approval -> approved/rejected)
+        (hasRole(['approver', 'admin'])
+          && resource.data.status == 'pending_approval'
+          && request.resource.data.status in ['approved', 'rejected']
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+               ['status','updated_at','approved_by','approved_by_name',
+                'rejected_by','rejected_by_name','repair_note']))
+        ||
+        // 3) ช่างซ่อม / แอดมิน: เริ่มซ่อมและปิดงาน
+        (hasRole(['technician', 'admin'])
+          && ((resource.data.status == 'approved'  && request.resource.data.status == 'repairing')
+           || (resource.data.status == 'repairing' && request.resource.data.status == 'completed'))
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+               ['status','updated_at','technician_id','technician_name',
+                'started_at','completed_at']));
+
+      allow delete: if false;
+    }
+  }
+}
